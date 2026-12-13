@@ -1,0 +1,20 @@
+[package]
+name = "stremio-season-cache"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-util", "time", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["cors"] }
+futures-util = "0.3"
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
+mime_guess = "2"
