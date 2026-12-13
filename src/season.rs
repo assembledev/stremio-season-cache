@@ -158,6 +158,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub fn seed(&self, season: &str, packs: Vec<Pack>) {
+        self.recent.lock().unwrap().insert(
+            season.into(),
+            (Instant::now(), Arc::new(OnceCell::from(packs))),
+        );
+    }
+
     pub fn new(budget: u64) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
@@ -192,11 +200,21 @@ impl Catalog {
             .insert(hash.to_owned(), Instant::now());
     }
 
-    // Serve a finished local episode first. Otherwise try another release on
-    // the next source listing, without ever splicing two files across seeks.
-    pub fn rank(&self, options: &mut Vec<(Pack, Vec<u64>)>, ep: usize) {
+    fn recent_failures(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
         let mut failed = self.failures.lock().unwrap();
         failed.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+        failed
+    }
+
+    pub fn alternative<'a>(&self, packs: &'a [Pack], quality: &str, ep: usize) -> Option<&'a Pack> {
+        let failed = self.recent_failures();
+        packs
+            .iter()
+            .find(|p| p.quality == quality && ep < p.files.len() && !failed.contains_key(&p.hash))
+    }
+
+    pub fn rank(&self, options: &mut Vec<(Pack, Vec<u64>)>, ep: usize) {
+        let failed = self.recent_failures();
         options.retain(|(p, _)| p.files.get(ep).is_some());
         options.sort_by_key(|(p, progress)| {
             let v = &p.files[ep];

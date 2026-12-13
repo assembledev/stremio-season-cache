@@ -69,10 +69,11 @@ is listening for requests. It does not contact providers or start downloads.
 - Browsing and HTTP HEAD requests do not start downloads. The first valid
   media GET selects the season as soon as the requested bytes arrive. Even
   a one-byte player probe can start a download.
-- If a release stalls, reopen the source list. For five minutes the add-on
-  prefers another complete release at the same resolution when available.
-  A fully cached episode still wins. Each playback URL always serves the
-  same file, including across seeks.
+- If a new release times out or is unavailable when starting from byte zero,
+  the add-on tries one other release at the same resolution if available.
+  Seeks stay on the file that opened. If playback stalls later, reopen the
+  source list. For five minutes the add-on prefers alternatives to failed
+  releases. A fully cached episode still wins.
 - The budget covers the selected torrent pieces, counting shared boundaries
   once. A new selection must start playing and save successfully before it
   can evict another release. Eviction takes the least recently played idle
@@ -88,11 +89,11 @@ is listening for requests. It does not contact providers or start downloads.
 - Media stays in its original format. The player handles codecs and subtitles.
   Subtitles and catalog data may still require an internet connection.
 
-Torrent metadata lookup has a 30-second limit. If playback cannot supply the
-first bytes within 20 seconds of opening a stream, the request returns HTTP
-504. A later 20-second stall closes the response. HTTP 502 indicates an
-unavailable provider or release. Local episodes remain playable during a
-provider outage.
+Each release gets up to 30 seconds for torrent metadata and 20 seconds for
+the first bytes. A new torrent that has received payload gets another 20
+seconds to finish the first piece. A later 20-second stall closes the
+response. HTTP 504 indicates a timeout and HTTP 502 an unavailable provider
+or release. Local episodes remain playable during a provider outage.
 
 ## Coverage and privacy
 

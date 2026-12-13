@@ -12,7 +12,9 @@ use axum::{
 };
 use cache::{Cache, Failure, STALL, Target};
 use futures_util::TryStreamExt;
-use librqbit::{DhtSessionConfig, Session, SessionOptions};
+use librqbit::{
+    ConnectionOptions, DhtSessionConfig, PeerConnectionOptions, Session, SessionOptions,
+};
 use season::{Catalog, episode, valid_hash};
 use serde_json::{Value, json};
 use std::{env, fs, sync::Arc, time::Duration};
@@ -78,7 +80,7 @@ async fn streams(
         let mut hints = json!({
             "filename": video.filename,
             "notWebReady": true,
-            "bingeGroup": format!("season-cache-{}", pack.hash)
+            "bingeGroup": format!("season-cache-{season}-{}", pack.quality)
         });
         if !progress.is_empty() {
             hints["videoSize"] = json!(video.length);
@@ -112,6 +114,7 @@ fn range(raw: &str, len: u64) -> Option<(u64, u64)> {
 fn failure(app: &App, hash: &str, cause: Failure) -> StatusCode {
     match cause {
         Failure::Missing => StatusCode::NOT_FOUND,
+        Failure::Busy => StatusCode::SERVICE_UNAVAILABLE,
         Failure::Full => StatusCode::INSUFFICIENT_STORAGE,
         Failure::TooLarge => {
             app.catalog.failed(hash);
@@ -143,30 +146,66 @@ async fn play(
     if !valid_hash(&hash) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let target = if let Some(hit) = app.cache.get(&hash, season, ep) {
-        Target::Cached(hit)
-    } else {
-        let pack = lookup(&app.catalog, season, Duration::from_secs(12))
-            .await?
-            .into_iter()
-            .find(|p| p.hash == hash && ep < p.files.len())
-            .ok_or(StatusCode::NOT_FOUND)?;
-        app.cache
-            .prepare(pack, ep, app.cache.source(&hash))
-            .await
-            .map_err(|e| failure(&app, &hash, e))?
-    };
-    respond(app, hash, target, method, headers, STALL).await
+    if let Some(hit) = app.cache.get(&hash, season, ep) {
+        return respond(app, Target::Cached(hit), method, &headers, STALL).await;
+    }
+    let mut packs = lookup(&app.catalog, season, Duration::from_secs(12)).await?;
+    let pos = packs
+        .iter()
+        .position(|p| p.hash == hash && ep < p.files.len())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let pack = packs.remove(pos);
+    let quality = pack.quality.clone();
+    let initial = method == Method::GET
+        && !headers.contains_key(header::IF_RANGE)
+        && headers.get(header::RANGE).is_none_or(|raw| {
+            raw.to_str()
+                .is_ok_and(|s| s.starts_with("bytes=0-") && range(s, u64::MAX).is_some())
+        });
+    let result = attempt(&app, pack, ep, method, &headers).await;
+    if initial
+        && matches!(
+            result,
+            Err(StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT)
+        )
+        && app.cache.get(&hash, season, ep).is_none()
+        && let Some(next) = app.catalog.alternative(&packs, &quality, ep)
+    {
+        let response = attempt(&app, next.clone(), ep, Method::GET, &headers).await?;
+        if response.status().is_success() {
+            app.cache
+                .bind(&hash, season, &next.hash)
+                .map_err(|e| failure(&app, &hash, e))?;
+        }
+        return Ok(response);
+    }
+    result
+}
+
+async fn attempt(
+    app: &Shared,
+    pack: season::Pack,
+    ep: usize,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
+    let hash = pack.hash.clone();
+    let target = app
+        .cache
+        .prepare(pack, ep, app.cache.source(&hash))
+        .await
+        .map_err(|e| failure(app, &hash, e))?;
+    respond(app.clone(), target, method, headers, STALL).await
 }
 
 async fn respond(
     app: Shared,
-    hash: String,
     target: Target,
     method: Method,
-    headers: HeaderMap,
+    headers: &HeaderMap,
     limit: Duration,
 ) -> Result<Response, StatusCode> {
+    let hash = target.hash();
     let v = target.video();
     let len = v.length;
     let mut res = Response::builder()
@@ -331,6 +370,14 @@ async fn main() -> Result<()> {
         disable_upload: true,
         ipv4_only: true,
         peer_limit: Some(32),
+        // Unreachable addresses must not occupy all peer slots during startup.
+        connect: Some(ConnectionOptions {
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(3)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let session = Session::new_with_opts(root.clone(), opts).await?;

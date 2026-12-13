@@ -29,6 +29,7 @@ type Evicted = (String, Release, OwnedMutexGuard<()>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
+    Busy,
     Full,
     TooLarge,
     Unavailable,
@@ -64,6 +65,7 @@ struct Release {
 struct Slot {
     gate: Arc<Gate<()>>,
     release: Option<Release>,
+    aliases: Vec<(String, String)>,
 }
 
 impl Slot {
@@ -74,10 +76,26 @@ impl Slot {
 
 type Slots = HashMap<String, Slot>;
 
+fn selected<'a>(slots: &'a Slots, hash: &str, season: &str) -> Option<(&'a String, &'a Slot)> {
+    slots
+        .get_key_value(hash)
+        .filter(|(_, s)| {
+            s.release
+                .as_ref()
+                .is_some_and(|r| r.packs.iter().any(|p| p.season == season))
+        })
+        .or_else(|| {
+            slots
+                .iter()
+                .find(|(_, s)| s.aliases.iter().any(|(h, id)| h == hash && id == season))
+        })
+}
+
 pub struct Playback {
     pub video: Video,
     pub handle: Arc<ManagedTorrent>,
     lease: Arc<Gate<()>>,
+    fresh: bool,
 }
 
 pub struct Admission {
@@ -94,6 +112,13 @@ pub enum Target {
 }
 
 impl Target {
+    pub fn hash(&self) -> String {
+        match self {
+            Self::Cached(hit) => hit.handle.info_hash().as_string(),
+            Self::New(plan) => plan.packs[0].hash.clone(),
+        }
+    }
+
     pub fn video(&self) -> &Video {
         match self {
             Self::Cached(c) => &c.video,
@@ -203,12 +228,27 @@ fn victims<'a>(
     Ok(remove)
 }
 
+// Keep the same read pending. Restarting it would lose the piece priority.
+async fn first_bytes<T>(
+    read: impl Future<Output = Result<T, Failure>>,
+    limit: Duration,
+    receiving: impl FnOnce() -> bool,
+) -> Result<T, Failure> {
+    tokio::pin!(read);
+    match timeout(limit, &mut read).await {
+        Ok(result) => result,
+        Err(_) if receiving() => timeout(limit, read).await.map_err(|_| Failure::Timeout)?,
+        Err(_) => Err(Failure::Timeout),
+    }
+}
+
 impl Playback {
     pub async fn read(self, start: u64, count: u64, limit: Duration) -> Result<Media, Failure> {
         // A successful HTTP status means there really is data at the requested offset.
-        let (first, chunks) = timeout(limit, async {
+        let read = async {
             let mut file = self
                 .handle
+                .clone()
                 .stream(self.video.idx)
                 .await
                 .map_err(|_| Failure::Unavailable)?;
@@ -216,9 +256,17 @@ impl Playback {
             let mut chunks = ReaderStream::with_capacity(file.take(count), 64 * 1024);
             let first = chunks.next().await.ok_or(Failure::Unavailable)??;
             Ok::<_, Failure>((first, chunks))
+        };
+        // A fresh torrent has no background selection yet. Its payload can
+        // only come from the requested stream, even before a piece verifies.
+        let (first, chunks) = first_bytes(read, limit, || {
+            self.fresh
+                && self
+                    .handle
+                    .live()
+                    .is_some_and(|live| live.stats_snapshot().fetched_bytes > 0)
         })
-        .await
-        .map_err(|_| Failure::Timeout)??;
+        .await?;
 
         let lease = self.lease;
         let rest = stream::try_unfold(chunks, move |mut chunks| {
@@ -376,16 +424,38 @@ impl Cache {
             .collect()
     }
 
+    // mpv seeks on the original URL, even after an HTTP redirect. Keep the
+    // binding on the winning release so eviction also removes it.
+    pub fn bind(&self, requested: &str, season: &str, actual: &str) -> Result<(), Failure> {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some((hash, _)) = selected(&slots, requested, season) {
+            return if hash == actual {
+                Ok(())
+            } else {
+                Err(Failure::Busy)
+            };
+        }
+        let (hash, _) = selected(&slots, actual, season).ok_or(Failure::Busy)?;
+        let hash = hash.to_owned();
+        slots
+            .get_mut(&hash)
+            .unwrap()
+            .aliases
+            .push((requested.into(), season.into()));
+        Ok(())
+    }
+
     // Seeks need just the in-memory file mapping and a lease on the handle.
     pub fn get(&self, hash: &str, season: &str, ep: usize) -> Option<Playback> {
         let slots = self.slots.lock().unwrap();
-        let slot = slots.get(hash)?;
+        let (_, slot) = selected(&slots, hash, season)?;
         let r = slot.release.as_ref()?;
         let pack = r.packs.iter().find(|p| p.season == season)?;
         Some(Playback {
             video: pack.files.get(ep)?.clone(),
             handle: r.handle.clone(),
             lease: slot.gate.clone(),
+            fresh: false,
         })
     }
 
@@ -457,9 +527,9 @@ impl Cache {
             slots.retain(|_, s| s.release.is_some() || s.busy());
             slots.entry(hash.clone()).or_default().gate.clone()
         };
-        let guard = timeout(METADATA + STALL, gate.lock_owned())
+        let guard = timeout(METADATA + 2 * STALL, gate.lock_owned())
             .await
-            .map_err(|_| Failure::Timeout)?;
+            .map_err(|_| Failure::Busy)?;
         // An overlapping range request may have finished admission meanwhile.
         if let Some(hit) = self.get(&hash, &pack.season, ep) {
             return Ok(Target::Cached(hit));
@@ -545,6 +615,7 @@ impl Cache {
             handle: handle.clone(),
             lease,
             video,
+            fresh,
         };
         let result = async {
             let body = playback.read(start, count, limit).await?;
@@ -609,6 +680,9 @@ impl Cache {
         handle: &Arc<ManagedTorrent>,
     ) -> Result<Vec<Evicted>, Failure> {
         let mut slots = self.slots.lock().unwrap();
+        if selected(&slots, hash, &packs.last().unwrap().season).is_some() {
+            return Err(Failure::Busy);
+        }
         let remove = eviction_plan(&slots, hash, self.budget, reserved)?;
         let now = SystemTime::now();
         slots.get_mut(hash).unwrap().release = Some(Release {
@@ -623,6 +697,7 @@ impl Cache {
             .map(|key| {
                 let slot = slots.get_mut(&key).unwrap();
                 let guard = slot.gate.clone().try_lock_owned().unwrap();
+                slot.aliases.clear();
                 (key, slot.release.take().unwrap(), guard)
             })
             .collect())
@@ -632,6 +707,36 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_an_active_startup_gets_one_extra_window() {
+        let limit = Duration::from_millis(10);
+        for active in [false, true] {
+            let ready = tokio::sync::Notify::new();
+            let result = first_bytes(
+                async {
+                    ready.notified().await;
+                    Ok(42)
+                },
+                limit,
+                || {
+                    ready.notify_one();
+                    active
+                },
+            )
+            .await;
+            assert_eq!(
+                result,
+                if active {
+                    Ok(42)
+                } else {
+                    Err(Failure::Timeout)
+                }
+            );
+        }
+        let stalled = first_bytes::<()>(std::future::pending(), limit, || true);
+        assert_eq!(stalled.await, Err(Failure::Timeout));
+    }
+
     #[test]
     fn eviction_protects_active_recent_and_oversized_requests() {
         let a = "a".to_string();

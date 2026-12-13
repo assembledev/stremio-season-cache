@@ -154,15 +154,79 @@ async fn request(
         .prepare(pack.clone(), 0, async { Ok(source) })
         .await
         .map_err(|e| failure(app, &pack.hash, e))?;
-    respond(
-        app.clone(),
-        pack.hash.clone(),
-        target,
-        method,
-        headers(range),
-        limit,
-    )
-    .await
+    respond(app.clone(), target, method, &headers(range), limit).await
+}
+
+#[tokio::test]
+async fn cold_start_retries_once_at_the_selected_resolution() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (backup, _) = fixture.install("backup", 1).await?;
+    let (dead, _) = fixture.torrent("dead").await?;
+    let (mut ultra, _) = fixture.torrent("ultra").await?;
+    ultra.quality = "4K".into();
+    let (bad, _) = fixture.torrent("failed").await?;
+    let mut app = fixture.app().await?;
+    app.catalog.failed(&bad.hash);
+    app.catalog
+        .seed(SEASON, vec![dead.clone(), ultra, bad, backup.clone()]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/key", listener.local_addr()?);
+    Arc::get_mut(&mut app).unwrap().url = base.clone();
+    let server = tokio::spawn(axum::serve(listener, routes("/key", app.clone())).into_future());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let url = format!("{base}/play/{}/{SEASON}:1", dead.hash);
+    let res = client
+        .get(&url)
+        .header(header::RANGE, "bytes=0-31")
+        .send()
+        .await?;
+    assert_eq!(res.status(), 206);
+    assert_eq!(
+        res.headers()[header::CONTENT_RANGE],
+        format!("bytes 0-31/{MIB}")
+    );
+    assert_eq!(res.url().as_str(), url);
+    app.catalog.seed(SEASON, vec![]);
+    let data = res.bytes().await?;
+    assert_eq!(data.len(), 32);
+    let seek = client
+        .get(&url)
+        .header(header::RANGE, "bytes=4096-4127")
+        .send()
+        .await?;
+    assert_eq!(
+        seek.headers()[header::CONTENT_RANGE],
+        format!("bytes 4096-4127/{MIB}")
+    );
+    assert_eq!(seek.bytes().await?, data);
+    assert!(!fixture.0.join(&dead.hash).exists());
+
+    // No peers in this session. A second failed release must stop the retry.
+    let (another, _) = fixture.torrent("another").await?;
+    let (other, _) = fixture.torrent("other").await?;
+    let url = format!("{base}/play/{}/{SEASON}:1", other.hash);
+    app.catalog
+        .seed(SEASON, vec![other, another.clone(), backup]);
+    let res = client.get(&url).send().await?;
+    assert_eq!(res.status(), 502);
+    assert_eq!(res.url().as_str(), url);
+    // A third, healthy choice must remain untouched until another request.
+    assert!(app.catalog.alternative(&[another], "1080p", 0).is_none());
+    for req in [
+        client.head(&url),
+        client.get(&url).header(header::RANGE, "bytes=100-"),
+        client.get(&url).header(header::RANGE, "bytes=-5"),
+        client.get(&url).header(header::IF_RANGE, "etag"),
+    ] {
+        let res = req.send().await?;
+        assert_eq!(res.status(), 502);
+        assert_eq!(res.url().as_str(), url);
+    }
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]
@@ -442,14 +506,8 @@ async fn simultaneous_requests_share_one_admission() -> Result<()> {
     let another = app
         .cache
         .prepare(pack.clone(), 1, async { panic!("duplicate fetch") });
-    let play = respond(
-        app.clone(),
-        pack.hash.clone(),
-        first,
-        Method::GET,
-        headers("bytes=7-7"),
-        STALL,
-    );
+    let range = headers("bytes=7-7");
+    let play = respond(app.clone(), first, Method::GET, &range, STALL);
     let (one, two) = tokio::join!(play, another);
     assert_eq!(one.unwrap().status(), 206);
     assert!(matches!(two.unwrap(), Target::Cached(_)));
