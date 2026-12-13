@@ -161,6 +161,8 @@ impl Catalog {
     pub fn new(budget: u64) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
+                // Reused connections can stall partway through the next episode listing.
+                .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(8))
                 .build()?,
             recent: Mutex::default(),
@@ -254,7 +256,26 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, extract::ConnectInfo, routing::get};
     use serde_json::json;
+    use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn episode_lookups_use_separate_connections() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let peer = |ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.to_string() };
+        let app = Router::new()
+            .route("/", get(peer))
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let client = Catalog::new(1 << 30)?.http;
+        let first = client.get(&url).send().await?.text().await?;
+        let second = client.get(&url).send().await?.text().await?;
+        server.abort();
+        assert_ne!(first, second);
+        Ok(())
+    }
 
     #[test]
     fn failed_release_yields_to_an_alternative_but_local_files_still_win() {
