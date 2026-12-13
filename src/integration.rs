@@ -165,6 +165,26 @@ async fn request(
     .await
 }
 
+#[tokio::test]
+async fn health_check_does_not_need_the_addon_key() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let router = routes("/key", fixture.app().await?);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    for (path, expected) in [
+        ("/health", StatusCode::NO_CONTENT),
+        ("/manifest.json", StatusCode::NOT_FOUND),
+        ("/key/manifest.json", StatusCode::OK),
+    ] {
+        let response = client.get(format!("http://{addr}{path}")).send().await?;
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_byte_selects_season_and_shared_torrent_resumes_offline() -> Result<()> {
     let fixture = Fixture::new()?;

@@ -226,8 +226,8 @@ async fn respond(
     Ok(res.body(Body::from_stream(stream)).unwrap())
 }
 
-fn routes(app: Shared) -> Router {
-    Router::new()
+fn routes(prefix: &str, app: Shared) -> Router {
+    let addon = Router::new()
         .route(
             "/manifest.json",
             get(|| async {
@@ -241,7 +241,10 @@ fn routes(app: Shared) -> Router {
         .route("/stream/series/{id}", get(streams))
         .route("/play/{hash}/{id}", get(play))
         .layer(CorsLayer::permissive())
-        .with_state(app)
+        .with_state(app);
+    Router::new()
+        .route("/health", get(|| async { StatusCode::NO_CONTENT }))
+        .nest(prefix, addon)
 }
 
 fn access(root: &std::path::Path, origin: &str) -> Result<String> {
@@ -336,7 +339,7 @@ async fn main() -> Result<()> {
         catalog: Catalog::new(budget)?,
         url: format!("{origin}{prefix}"),
     });
-    axum::serve(socket, Router::new().nest(&prefix, routes(app))).await?;
+    axum::serve(socket, routes(&prefix, app)).await?;
     Ok(())
 }
 

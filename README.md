@@ -61,6 +61,9 @@ and keep request URLs out of logs. Install the generated URL on the player.
 To rotate it, stop the process, remove `access` from the cache directory,
 restart and reinstall the add-on.
 
+`GET /health` returns HTTP 204 without the installation key once the server
+is listening for requests. It does not contact providers or start downloads.
+
 ## Cache behavior
 
 - Browsing and HTTP HEAD requests do not start downloads. The first valid
