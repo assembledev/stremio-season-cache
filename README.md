@@ -92,7 +92,9 @@ is listening for requests. It does not contact providers or start downloads.
 Each release gets up to 30 seconds for torrent metadata and 20 seconds for
 the first bytes. A new torrent that has received payload gets another 20
 seconds to finish the first piece. A later 20-second stall closes the
-response. HTTP 504 indicates a timeout and HTTP 502 an unavailable provider
+response. The cache keeps the most recent stalled read prioritized until
+its piece arrives, a newer read stalls, or the release is evicted.
+HTTP 504 indicates a timeout and HTTP 502 an unavailable provider
 or release. Local episodes remain playable during a provider outage.
 
 ## Coverage and privacy

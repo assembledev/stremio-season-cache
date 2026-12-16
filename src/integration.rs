@@ -515,3 +515,108 @@ async fn simultaneous_requests_share_one_admission() -> Result<()> {
     assert_eq!(saved.len(), 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_seek_keeps_priority_when_a_peer_returns() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (pack, dir) = fixture.install("partial", 1).await?;
+    for v in &pack.files {
+        fs::File::create(dir.join("files").join(&v.filename))?;
+    }
+    let session = Session::new_with_opts(
+        fixture.0.clone(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: "127.0.0.1:0".parse()?,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            disable_upload: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let addr = session.listen_addr().unwrap();
+    let cache = Cache::open(fixture.0.clone(), 4 * MIB, session.clone()).await?;
+    let ep = pack
+        .files
+        .iter()
+        .position(|v| v.filename == "3.mp4")
+        .unwrap();
+    let hit = cache.get(&pack.hash, SEASON, ep).unwrap();
+    hit.handle.wait_until_initialized().await?;
+    let h = hit.handle.clone();
+    // Let the first piece arrive alone so ordinary season order cannot mask a lost seek.
+    session
+        .ratelimits
+        .set_download_bps(std::num::NonZeroU32::new(65536));
+    assert!(matches!(
+        hit.read(MIB / 2, 1, Duration::from_millis(50)).await,
+        Err(cache::Failure::Timeout)
+    ));
+    // The player has already gone away when the only seeder connects.
+    let seed = Session::new_with_opts(fixture.0.join("seed"), isolated()).await?;
+    let seeded = seed
+        .add_torrent(
+            AddTorrent::from_bytes(fs::read(dir.join("metadata.torrent"))?),
+            Some(AddTorrentOptions {
+                output_folder: Some(fixture.0.join("seed").display().to_string()),
+                overwrite: true,
+                initial_peers: Some(vec![addr]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    seeded.wait_until_initialized().await?;
+    assert!(seeded.stats().finished);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while h.stats().progress_bytes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(h.stats().file_progress[pack.files[ep].idx] > 0);
+    let mut retry = cache
+        .get(&pack.hash, SEASON, ep)
+        .unwrap()
+        .read(MIB / 2, 1, Duration::from_millis(150))
+        .await
+        .unwrap();
+    assert_eq!(retry.try_next().await?.unwrap()[0], 4);
+    seed.stop().await;
+    cache.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_releases_leave_room_for_other_readers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (a, first) = fixture.install("first", 1).await?;
+    let (b, second) = fixture.install("second", 2).await?;
+    for (pack, dir) in [(&a, first), (&b, second)] {
+        fs::File::create(dir.join("files").join(&pack.files[0].filename))?;
+    }
+    let session = Session::new_with_opts(
+        fixture.0.clone(),
+        SessionOptions {
+            runtime_worker_threads: Some(2),
+            ..isolated()
+        },
+    )
+    .await?;
+    let cache = Cache::open(fixture.0.clone(), 8 * MIB, session).await?;
+    for pack in [&a, &b] {
+        let hit = cache.get(&pack.hash, SEASON, 0).unwrap();
+        hit.handle.wait_until_initialized().await?;
+        assert!(matches!(
+            hit.read(0, 1, Duration::from_millis(50)).await,
+            Err(cache::Failure::Timeout)
+        ));
+    }
+    let hit = cache.get(&a.hash, SEASON, 1).unwrap();
+    let mut local = hit.read(0, 1, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(local.try_next().await?.unwrap().len(), 1);
+    Ok(())
+}

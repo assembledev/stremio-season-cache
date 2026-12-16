@@ -91,11 +91,18 @@ fn selected<'a>(slots: &'a Slots, hash: &str, season: &str) -> Option<(&'a Strin
         })
 }
 
+enum Start {
+    Fresh,
+    AdditionalSeason,
+    Cached,
+}
+
 pub struct Playback {
     pub video: Video,
     pub handle: Arc<ManagedTorrent>,
     lease: Arc<Gate<()>>,
-    fresh: bool,
+    start: Start,
+    pending: Arc<Pending>,
 }
 
 pub struct Admission {
@@ -132,6 +139,7 @@ pub struct Cache {
     budget: u64,
     session: Arc<Session>,
     slots: Mutex<Slots>,
+    pending: Arc<Pending>,
 }
 
 fn indices(packs: &[Pack]) -> HashSet<usize> {
@@ -242,13 +250,33 @@ async fn first_bytes<T>(
     }
 }
 
+// rqbit gives priority only to live readers. Keep the latest stalled read
+// until its first chunk arrives. Each reader holds a shared I/O permit,
+// so the entire cache gets one such waiter, without an eviction lease.
+#[derive(Default)]
+struct Pending(Mutex<Option<(usize, tokio::task::JoinSet<()>)>>);
+
+impl Pending {
+    fn finish(&self, id: usize, read: impl Future + Send + 'static) {
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move {
+            let _ = read.await;
+        });
+        *self.0.lock().unwrap() = Some((id, task));
+    }
+
+    fn cancel(&self, id: usize) {
+        self.0.lock().unwrap().take_if(|(owner, _)| *owner == id);
+    }
+}
+
 impl Playback {
     pub async fn read(self, start: u64, count: u64, limit: Duration) -> Result<Media, Failure> {
         // A successful HTTP status means there really is data at the requested offset.
-        let read = async {
-            let mut file = self
-                .handle
-                .clone()
+        let id = self.handle.id();
+        let handle = self.handle.clone();
+        let mut read = Box::pin(async move {
+            let mut file = handle
                 .stream(self.video.idx)
                 .await
                 .map_err(|_| Failure::Unavailable)?;
@@ -256,26 +284,32 @@ impl Playback {
             let mut chunks = ReaderStream::with_capacity(file.take(count), 64 * 1024);
             let first = chunks.next().await.ok_or(Failure::Unavailable)??;
             Ok::<_, Failure>((first, chunks))
-        };
+        });
         // A fresh torrent has no background selection yet. Its payload can
         // only come from the requested stream, even before a piece verifies.
-        let (first, chunks) = first_bytes(read, limit, || {
-            self.fresh
+        let result = first_bytes(&mut read, limit, || {
+            matches!(self.start, Start::Fresh)
                 && self
                     .handle
                     .live()
                     .is_some_and(|live| live.stats_snapshot().fetched_bytes > 0)
         })
-        .await?;
-
+        .await;
+        if matches!(result, Err(Failure::Timeout)) && matches!(self.start, Start::Cached) {
+            self.pending.finish(id, read);
+        }
+        let (first, chunks) = result?;
         let lease = self.lease;
-        let rest = stream::try_unfold(chunks, move |mut chunks| {
+        let rest = stream::try_unfold((chunks, self.pending), move |(mut chunks, pending)| {
             let _keep_alive = &lease;
             async move {
                 match timeout(limit, chunks.next()).await {
-                    Ok(Some(chunk)) => Ok(Some((chunk?, chunks))),
+                    Ok(Some(chunk)) => Ok(Some((chunk?, (chunks, pending)))),
                     Ok(None) => Ok(None),
-                    Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    Err(_) => {
+                        pending.finish(id, async move { chunks.next().await });
+                        Err(io::Error::from(io::ErrorKind::TimedOut))
+                    }
                 }
             }
         });
@@ -321,6 +355,7 @@ impl Cache {
             budget,
             session,
             slots: Mutex::default(),
+            pending: Default::default(),
         };
         let mut entries = Vec::new();
         for entry in fs::read_dir(&cache.root)? {
@@ -455,7 +490,8 @@ impl Cache {
             video: pack.files.get(ep)?.clone(),
             handle: r.handle.clone(),
             lease: slot.gate.clone(),
-            fresh: false,
+            start: Start::Cached,
+            pending: self.pending.clone(),
         })
     }
 
@@ -612,10 +648,15 @@ impl Cache {
             }
         };
         let playback = Playback {
+            pending: self.pending.clone(),
             handle: handle.clone(),
             lease,
             video,
-            fresh,
+            start: if fresh {
+                Start::Fresh
+            } else {
+                Start::AdditionalSeason
+            },
         };
         let result = async {
             let body = playback.read(start, count, limit).await?;
@@ -637,6 +678,7 @@ impl Cache {
                 }
             };
             for (key, release, _lease) in old {
+                self.pending.cancel(release.handle.id());
                 if self
                     .session
                     .delete(release.handle.id().into(), false)
